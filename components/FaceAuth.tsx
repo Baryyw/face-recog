@@ -11,6 +11,7 @@ import {
   mouthWidthToEyeDistanceRatio,
   noseOffsetRatio,
 } from "@/lib/liveness";
+import styles from "./FaceAuth.module.css";
 
 type Mode = "login" | "register";
 type Stage =
@@ -23,6 +24,11 @@ type Stage =
   | "verifying"
   | "done";
 type CameraPermission = "unknown" | "granted" | "denied";
+type VisualState = "muted" | "warn" | "idle" | "active" | "success" | "error";
+
+const CHALLENGE_COUNT = 2;
+const CHALLENGE_TIMEOUT_MS = 7000;
+const CALIBRATION_FRAMES = 20;
 
 export default function FaceAuth() {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -36,6 +42,8 @@ export default function FaceAuth() {
   const [statusText, setStatusText] = useState("Memuat model...");
   const [message, setMessage] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
   const [cameraPermission, setCameraPermission] = useState<CameraPermission>("unknown");
+  const [cameraActive, setCameraActive] = useState(false);
+  const [challengeProgress, setChallengeProgress] = useState<{ current: number; total: number } | null>(null);
 
   const baselineRef = useRef<Baseline | null>(null);
   const calibrationSamplesRef = useRef<{ ear: number; mouthRatio: number; noseOffset: number }[]>([]);
@@ -55,31 +63,30 @@ export default function FaceAuth() {
         faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
         faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
       ]);
-      if (!cancelled) {
-        // Cek status izin kamera yang sudah ada (jika browser mendukung Permissions API)
-        // tanpa memicu prompt, supaya kita tahu perlu minta izin atau tidak.
-        try {
-          const status = await navigator.permissions?.query({
-            name: "camera" as PermissionName,
-          });
-          if (!cancelled && status?.state === "granted") {
-            setCameraPermission("granted");
-            setStage("idle");
-            setStatusText("Kamera sudah diizinkan. Klik mulai untuk lanjut.");
-          } else if (!cancelled && status?.state === "denied") {
-            setCameraPermission("denied");
-            setStage("needs-permission");
-            setStatusText("Akses kamera diblokir. Izinkan lewat pengaturan browser.");
-          } else if (!cancelled) {
-            setStage("needs-permission");
-            setStatusText("Izinkan akses kamera untuk melanjutkan.");
-          }
-        } catch {
-          // Permissions API untuk kamera tidak didukung di browser ini
-          if (!cancelled) {
-            setStage("needs-permission");
-            setStatusText("Izinkan akses kamera untuk melanjutkan.");
-          }
+      if (cancelled) return;
+
+      // Cek status izin kamera yang sudah ada (jika browser mendukung Permissions API)
+      // tanpa memicu prompt, supaya kita tahu perlu minta izin atau tidak.
+      try {
+        const status = await navigator.permissions?.query({ name: "camera" as PermissionName });
+        if (cancelled) return;
+        if (status?.state === "granted") {
+          setCameraPermission("granted");
+          setStage("idle");
+          setStatusText("Kamera sudah diizinkan. Klik mulai untuk lanjut.");
+        } else if (status?.state === "denied") {
+          setCameraPermission("denied");
+          setStage("needs-permission");
+          setStatusText("Akses kamera diblokir. Izinkan lewat pengaturan browser.");
+        } else {
+          setStage("needs-permission");
+          setStatusText("Izinkan akses kamera untuk melanjutkan.");
+        }
+      } catch {
+        // Permissions API untuk kamera tidak didukung di browser ini
+        if (!cancelled) {
+          setStage("needs-permission");
+          setStatusText("Izinkan akses kamera untuk melanjutkan.");
         }
       }
     })().catch((err) => {
@@ -94,22 +101,29 @@ export default function FaceAuth() {
   const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    setCameraActive(false);
   }, []);
 
   useEffect(() => () => stopCamera(), [stopCamera]);
 
   const startCamera = useCallback(async () => {
-    if (streamRef.current) return; // kamera sudah aktif dari permintaan izin sebelumnya
+    if (streamRef.current) {
+      setCameraActive(true);
+      return; // kamera sudah aktif dari permintaan izin sebelumnya
+    }
     const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 480, height: 360 } });
     streamRef.current = stream;
     if (videoRef.current) {
       videoRef.current.srcObject = stream;
       await videoRef.current.play();
     }
+    setCameraActive(true);
   }, []);
 
   const requestCameraPermission = useCallback(async () => {
+    if (stage !== "needs-permission") return; // cegah klik ganda
     setMessage(null);
     setStage("requesting-permission");
     setStatusText("Meminta izin kamera...");
@@ -127,7 +141,7 @@ export default function FaceAuth() {
         text: "Izin kamera ditolak atau tidak tersedia. Aktifkan akses kamera di pengaturan browser lalu coba lagi.",
       });
     }
-  }, [startCamera]);
+  }, [startCamera, stage]);
 
   const detectOnce = useCallback(async () => {
     const faceapi = faceapiRef.current;
@@ -153,13 +167,14 @@ export default function FaceAuth() {
   const runChallenge = useCallback(
     (type: ChallengeType) => {
       setStatusText(CHALLENGE_LABEL[type]);
+      setChallengeProgress({ current: challengeIndexRef.current + 1, total: challengeQueueRef.current.length });
       challengeStartRef.current = Date.now();
-      const CHALLENGE_TIMEOUT_MS = 7000;
 
       const step = async () => {
         const elapsed = Date.now() - challengeStartRef.current;
         if (elapsed > CHALLENGE_TIMEOUT_MS) {
           setMessage({ type: "error", text: "Waktu habis, coba lagi." });
+          setChallengeProgress(null);
           setStage("idle");
           stopCamera();
           return;
@@ -188,14 +203,13 @@ export default function FaceAuth() {
 
   const startChallenges = useCallback(() => {
     const shuffled = [...ALL_CHALLENGES].sort(() => Math.random() - 0.5);
-    challengeQueueRef.current = shuffled.slice(0, 2);
+    challengeQueueRef.current = shuffled.slice(0, CHALLENGE_COUNT);
     challengeIndexRef.current = 0;
     setStage("challenge");
     runChallenge(challengeQueueRef.current[0]);
   }, [runChallenge]);
 
   const runCalibrationLoop = useCallback(() => {
-    const CALIBRATION_FRAMES = 20;
     const step = async () => {
       const result = await detectOnce();
       if (result) {
@@ -218,8 +232,14 @@ export default function FaceAuth() {
   const finishAndCapture = useCallback(async () => {
     setStage("verifying");
     setStatusText("Liveness terverifikasi. Mengambil data wajah...");
+    setChallengeProgress(null);
     const faceapi = faceapiRef.current;
-    if (!faceapi || !videoRef.current) return;
+    if (!faceapi || !videoRef.current) {
+      setMessage({ type: "error", text: "Terjadi kesalahan internal, coba lagi." });
+      setStage("idle");
+      stopCamera();
+      return;
+    }
 
     const result = await faceapi
       .detectSingleFace(videoRef.current, new faceapi.TinyFaceDetectorOptions())
@@ -237,14 +257,16 @@ export default function FaceAuth() {
 
     try {
       if (mode === "register") {
+        const trimmedUsername = username.trim();
         const res = await fetch("/api/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username: username.trim(), descriptor, livenessVerified: true }),
+          body: JSON.stringify({ username: trimmedUsername, descriptor, livenessVerified: true }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Registrasi gagal");
-        setMessage({ type: "success", text: `Berhasil daftar sebagai "${username.trim()}"` });
+        setMessage({ type: "success", text: `Berhasil daftar sebagai "${trimmedUsername}"` });
+        setUsername(""); // hindari re-submit username lama saat daftar berikutnya
       } else {
         const res = await fetch("/api/login", {
           method: "POST",
@@ -266,6 +288,7 @@ export default function FaceAuth() {
   }, [mode, username, stopCamera]);
 
   const beginFlow = useCallback(async () => {
+    if (stage !== "idle") return; // cegah klik ganda / mulai dobel
     if (cameraPermission !== "granted") {
       setStage("needs-permission");
       setMessage({ type: "error", text: "Izinkan akses kamera terlebih dahulu." });
@@ -287,95 +310,173 @@ export default function FaceAuth() {
     }
     setStage("calibrating");
     setStatusText("Posisikan wajah di tengah, tetap natural...");
+    setChallengeProgress(null);
     calibrationSamplesRef.current = [];
     runCalibrationLoop();
-  }, [mode, username, startCamera, runCalibrationLoop, cameraPermission]);
+  }, [mode, username, startCamera, runCalibrationLoop, cameraPermission, stage]);
 
   const reset = useCallback(() => {
     setMessage(null);
+    setChallengeProgress(null);
     setStage(cameraPermission === "granted" ? "idle" : "needs-permission");
     setStatusText(
       cameraPermission === "granted" ? "Kamera aktif. Klik mulai untuk lanjut." : "Izinkan akses kamera untuk melanjutkan."
     );
   }, [cameraPermission]);
 
-  const isBusy = stage === "calibrating" || stage === "challenge" || stage === "verifying";
+  const switchMode = useCallback(
+    (next: Mode) => {
+      if (isBusyStage(stage)) return; // tombol memang disabled saat busy, ini jaga-jaga tambahan
+      setMode(next);
+      reset();
+    },
+    [stage, reset]
+  );
+
+  const isBusy = isBusyStage(stage);
+
+  const visualState: VisualState =
+    message?.type === "error"
+      ? "error"
+      : stage === "done"
+      ? "success"
+      : stage === "needs-permission" || stage === "requesting-permission"
+      ? "warn"
+      : stage === "calibrating" || stage === "challenge" || stage === "verifying"
+      ? "active"
+      : stage === "loading-models"
+      ? "muted"
+      : "idle";
 
   return (
-    <div className="card">
-      <h1>Face Login</h1>
-      <p className="subtitle">Login dengan pengenalan wajah + liveness detection</p>
+    <div className={styles.page}>
+      <div className={styles.card}>
+        <div className={styles.eyebrow}>Akses Biometrik</div>
+        <h1 className={styles.title}>Face Login</h1>
+        <p className={styles.subtitle}>Verifikasi wajah dengan pemeriksaan liveness</p>
 
-      <div className="mode-toggle">
-        <button
-          className={mode === "login" ? "active" : ""}
-          onClick={() => {
-            setMode("login");
-            reset();
-          }}
-          disabled={isBusy}
-        >
-          Login
-        </button>
-        <button
-          className={mode === "register" ? "active" : ""}
-          onClick={() => {
-            setMode("register");
-            reset();
-          }}
-          disabled={isBusy}
-        >
-          Daftar
-        </button>
+        <div className={styles.segmented} role="tablist" aria-label="Mode">
+          <div className={styles.segmentedIndicator} data-mode={mode} />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "login"}
+            className={styles.segmentedBtn}
+            onClick={() => switchMode("login")}
+            disabled={isBusy}
+          >
+            Login
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "register"}
+            className={styles.segmentedBtn}
+            onClick={() => switchMode("register")}
+            disabled={isBusy}
+          >
+            Daftar
+          </button>
+        </div>
+
+        <div className={styles.fieldWrap} data-visible={mode === "register"}>
+          <input
+            type="text"
+            placeholder="Username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            disabled={isBusy}
+            className={styles.input}
+          />
+        </div>
+
+        <div className={styles.viewfinder} data-state={visualState}>
+          <video ref={videoRef} muted playsInline className={styles.video} data-active={cameraActive} />
+
+          {!cameraActive && (
+            <div className={styles.cameraOff}>
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M3 3l18 18M9 7h4l1.5 2H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H8m-3-3V9a2 2 0 0 1 2-2h.5M12 17a4 4 0 0 0 3.9-3.1"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>Kamera nonaktif</span>
+            </div>
+          )}
+
+          <span className={`${styles.corner} ${styles.cornerTl}`} />
+          <span className={`${styles.corner} ${styles.cornerTr}`} />
+          <span className={`${styles.corner} ${styles.cornerBl}`} />
+          <span className={`${styles.corner} ${styles.cornerBr}`} />
+          {visualState === "active" && <div className={styles.scanLine} />}
+
+          {challengeProgress && (
+            <div className={styles.progressDots} aria-label={`Tantangan ${challengeProgress.current} dari ${challengeProgress.total}`}>
+              {Array.from({ length: challengeProgress.total }).map((_, i) => (
+                <span key={i} className={i < challengeProgress.current ? styles.dotActive : styles.dot} />
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className={styles.statusRow} data-state={visualState}>
+          <span className={styles.statusDot} />
+          <span className={styles.statusText}>{statusText}</span>
+          {challengeProgress && (
+            <span className={styles.statusCount}>
+              {challengeProgress.current}/{challengeProgress.total}
+            </span>
+          )}
+        </div>
+
+        {stage === "needs-permission" && (
+          <button className={styles.primaryBtn} data-tone="warn" onClick={requestCameraPermission}>
+            Izinkan Akses Kamera
+          </button>
+        )}
+        {stage === "requesting-permission" && (
+          <button className={styles.primaryBtn} disabled>
+            <span className={styles.spinner} /> Meminta izin kamera...
+          </button>
+        )}
+        {stage === "idle" && (
+          <button className={styles.primaryBtn} onClick={beginFlow}>
+            {mode === "register" ? "Mulai Pendaftaran" : "Mulai Login"}
+          </button>
+        )}
+        {stage === "loading-models" && (
+          <button className={styles.primaryBtn} disabled>
+            <span className={styles.spinner} /> Memuat model...
+          </button>
+        )}
+        {isBusy && (
+          <button className={styles.primaryBtn} disabled>
+            <span className={styles.spinner} /> Memproses...
+          </button>
+        )}
+        {stage === "done" && (
+          <button className={styles.primaryBtn} onClick={reset}>
+            Ulangi
+          </button>
+        )}
+
+        {message && (
+          <div className={styles.message} data-type={message.type} role="status">
+            <span className={styles.messageIcon} aria-hidden="true">
+              {message.type === "success" ? "✓" : message.type === "error" ? "!" : "i"}
+            </span>
+            {message.text}
+          </div>
+        )}
       </div>
-
-      {mode === "register" && (
-        <input
-          type="text"
-          placeholder="Username"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          disabled={isBusy}
-        />
-      )}
-
-      <div className="video-wrap">
-        <video ref={videoRef} muted playsInline />
-        <div className="status-badge">{statusText}</div>
-      </div>
-
-      {stage === "needs-permission" && (
-        <button className="primary" onClick={requestCameraPermission}>
-          Izinkan Akses Kamera
-        </button>
-      )}
-      {stage === "requesting-permission" && (
-        <button className="primary" disabled>
-          Meminta izin kamera...
-        </button>
-      )}
-      {stage === "idle" && (
-        <button className="primary" onClick={beginFlow}>
-          {mode === "register" ? "Mulai Pendaftaran" : "Mulai Login"}
-        </button>
-      )}
-      {stage === "loading-models" && (
-        <button className="primary" disabled>
-          Memuat model...
-        </button>
-      )}
-      {isBusy && (
-        <button className="primary" disabled>
-          Memproses...
-        </button>
-      )}
-      {stage === "done" && (
-        <button className="primary" onClick={reset}>
-          Ulangi
-        </button>
-      )}
-
-      {message && <div className={`message ${message.type}`}>{message.text}</div>}
     </div>
   );
+}
+
+function isBusyStage(stage: Stage) {
+  return stage === "calibrating" || stage === "challenge" || stage === "verifying";
 }

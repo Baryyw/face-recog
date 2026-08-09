@@ -24,16 +24,23 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Liveness belum terverifikasi" }, { status: 400 });
   }
 
-  const existing = await findUserByUsername(username.trim());
-  if (existing) {
-    return NextResponse.json({ error: "Username sudah terdaftar" }, { status: 409 });
+  try {
+    const existing = await findUserByUsername(username.trim());
+    if (existing) {
+      return NextResponse.json({ error: "Username sudah terdaftar" }, { status: 409 });
+    }
+
+    await saveUser({
+      username: username.trim(),
+      descriptor,
+      createdAt: new Date().toISOString(),
+    });
+
+    return NextResponse.json({ success: true });
+  } catch (err: any) {
+    console.error("register error:", err);
+    const msg = err?.message === "Username sudah terdaftar" ? err.message : "Terjadi kesalahan pada server";
+    const status = msg === "Username sudah terdaftar" ? 409 : 500;
+    return NextResponse.json({ error: msg }, { status });
   }
-
-  await saveUser({
-    username: username.trim(),
-    descriptor,
-    createdAt: new Date().toISOString(),
-  });
-
-  return NextResponse.json({ success: true });
 }
