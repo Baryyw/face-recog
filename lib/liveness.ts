@@ -54,7 +54,7 @@ export type Baseline = {
 
 export type ChallengeType = "BLINK" | "SMILE" | "HEAD_TURN";
 
-export const ALL_CHALLENGES: ChallengeType[] = ["BLINK", "SMILE", "HEAD_TURN"];
+export const ALL_CHALLENGES: ChallengeType[] = ["SMILE", "HEAD_TURN"];
 
 export const CHALLENGE_LABEL: Record<ChallengeType, string> = {
   BLINK: "Kedipkan mata Anda",

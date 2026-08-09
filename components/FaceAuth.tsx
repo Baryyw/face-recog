@@ -45,6 +45,19 @@ export default function FaceAuth() {
   const [cameraActive, setCameraActive] = useState(false);
   const [challengeProgress, setChallengeProgress] = useState<{ current: number; total: number } | null>(null);
 
+  // Dibaca di dalam finishAndCapture supaya tidak kena stale closure dari
+  // rantai runChallenge -> step (yang hanya dibuat ulang saat detectOnce/
+  // stopCamera berubah, bukan saat mode/username berubah).
+  const modeRef = useRef(mode);
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  const usernameRef = useRef(username);
+  useEffect(() => {
+    usernameRef.current = username;
+  }, [username]);
+
   const baselineRef = useRef<Baseline | null>(null);
   const calibrationSamplesRef = useRef<{ ear: number; mouthRatio: number; noseOffset: number }[]>([]);
   const challengeQueueRef = useRef<ChallengeType[]>([]);
@@ -255,9 +268,15 @@ export default function FaceAuth() {
 
     const descriptor = Array.from(result.descriptor as Float32Array);
 
+    // Ambil dari ref, bukan dari variabel state `mode`/`username` di scope
+    // luar — closure ini bisa jadi "beku" pada versi lama kalau dipanggil
+    // lewat rantai runChallenge/step yang sudah lama tidak dibuat ulang.
+    const currentMode = modeRef.current;
+    const currentUsername = usernameRef.current;
+
     try {
-      if (mode === "register") {
-        const trimmedUsername = username.trim();
+      if (currentMode === "register") {
+        const trimmedUsername = currentUsername.trim();
         const res = await fetch("/api/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -284,8 +303,7 @@ export default function FaceAuth() {
     } finally {
       stopCamera();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, username, stopCamera]);
+  }, [stopCamera]);
 
   const beginFlow = useCallback(async () => {
     if (stage !== "idle") return; // cegah klik ganda / mulai dobel
@@ -339,14 +357,14 @@ export default function FaceAuth() {
     message?.type === "error"
       ? "error"
       : stage === "done"
-      ? "success"
-      : stage === "needs-permission" || stage === "requesting-permission"
-      ? "warn"
-      : stage === "calibrating" || stage === "challenge" || stage === "verifying"
-      ? "active"
-      : stage === "loading-models"
-      ? "muted"
-      : "idle";
+        ? "success"
+        : stage === "needs-permission" || stage === "requesting-permission"
+          ? "warn"
+          : stage === "calibrating" || stage === "challenge" || stage === "verifying"
+            ? "active"
+            : stage === "loading-models"
+              ? "muted"
+              : "idle";
 
   return (
     <div className={styles.page}>
@@ -378,17 +396,19 @@ export default function FaceAuth() {
             Daftar
           </button>
         </div>
-
-        <div className={styles.fieldWrap} data-visible={mode === "register"}>
-          <input
-            type="text"
-            placeholder="Username"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            disabled={isBusy}
-            className={styles.input}
-          />
-        </div>
+        {mode === "register" && (
+          <div className={styles.fieldWrap} data-visible={mode === "register"}>
+            <input
+              type="text"
+              placeholder="Username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              disabled={isBusy}
+              className={styles.input}
+            />
+          </div>
+        )
+        }
 
         <div className={styles.viewfinder} data-state={visualState}>
           <video ref={videoRef} muted playsInline className={styles.video} data-active={cameraActive} />
